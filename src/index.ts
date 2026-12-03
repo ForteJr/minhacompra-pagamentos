@@ -4,13 +4,15 @@ interface Env {
   ORDERS: KVNamespace;
   MP_ACCESS_TOKEN: string;
   MP_WEBHOOK_SECRET: string;
-  LICENSE_PRICE_CENTS: string;
+  LICENSE_ANNUAL_PRICE_CENTS: string;
+  LICENSE_LIFETIME_PRICE_CENTS: string;
   FIREBASE_PROJECT_ID: string;
 }
 
 type OrderRecord = {
   orderId: string;
   uid: string;
+  plan: "annual" | "lifetime";
   paymentId?: string;
   status: "pending" | "approved" | "rejected" | "cancelled";
   amountCents: number;
@@ -63,21 +65,29 @@ async function authenticatedUid(request: Request, env: Env): Promise<string | nu
 }
 
 async function createPix(request: Request, env: Env, uid: string): Promise<Response> {
-  let body: { email?: string };
+  let body: { email?: string; plan?: string };
   try {
-    body = await request.json() as { email?: string };
+    body = await request.json() as { email?: string; plan?: string };
   } catch {
     return json({ error: "JSON inválido." }, 400);
   }
+
+  if (body.plan !== "annual" && body.plan !== "lifetime") {
+    return json({ error: "Selecione um plano válido: annual ou lifetime." }, 400);
+  }
+  const plan = body.plan;
 
   const email = typeof body.email === "string" ? body.email.trim() : "";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return json({ error: "Informe um e-mail válido para o pagamento." }, 400);
   }
 
-  const priceCents = Number(env.LICENSE_PRICE_CENTS);
+  const configuredPrice = plan === "annual"
+    ? env.LICENSE_ANNUAL_PRICE_CENTS
+    : env.LICENSE_LIFETIME_PRICE_CENTS;
+  const priceCents = Number(configuredPrice);
   if (!Number.isSafeInteger(priceCents) || priceCents < 100) {
-    return json({ error: "Preço da licença ainda não configurado no servidor." }, 503);
+    return json({ error: "Preço do plano ainda não configurado no servidor." }, 503);
   }
   if (!env.MP_ACCESS_TOKEN) return json({ error: "Credencial do Mercado Pago não configurada." }, 503);
 
@@ -94,7 +104,9 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
     },
     body: JSON.stringify({
       transaction_amount: amount,
-      description: "Licença permanente MinhaCompra",
+      description: plan === "annual"
+        ? "Plano anual MinhaCompra - 12 meses"
+        : "Licença permanente MinhaCompra",
       payment_method_id: "pix",
       payer: { email },
       external_reference: orderId,
@@ -118,6 +130,7 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
   const record: OrderRecord = {
     orderId,
     uid,
+    plan,
     paymentId: String(payment.id),
     status: "pending",
     amountCents: priceCents,
@@ -131,6 +144,7 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
     orderId,
     paymentId: String(payment.id),
     status: "pending",
+    plan,
     amount,
     qrCode: pix?.qr_code || null,
     qrCodeBase64: pix?.qr_code_base64 || null,
