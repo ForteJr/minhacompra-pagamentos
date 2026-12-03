@@ -13,11 +13,23 @@ type OrderRecord = {
   orderId: string;
   uid: string;
   plan: "annual" | "lifetime";
+  deviceId: string;
   paymentId?: string;
   status: "pending" | "approved" | "rejected" | "cancelled";
+  activationStatus?: "waiting_payment" | "activated" | "device_conflict";
   amountCents: number;
   createdAt: string;
   updatedAt: string;
+};
+
+type LicenseRecord = {
+  uid: string;
+  deviceId: string;
+  plan: "annual" | "lifetime";
+  status: "active";
+  activatedAt: string;
+  expiresAt: string | null;
+  lastOrderId: string;
 };
 
 const firebaseKeys = createRemoteJWKSet(
@@ -64,10 +76,14 @@ async function authenticatedUid(request: Request, env: Env): Promise<string | nu
   }
 }
 
+function validDeviceId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{8,128}$/.test(value);
+}
+
 async function createPix(request: Request, env: Env, uid: string): Promise<Response> {
-  let body: { email?: string; plan?: string };
+  let body: { email?: string; plan?: string; deviceId?: string };
   try {
-    body = await request.json() as { email?: string; plan?: string };
+    body = await request.json() as { email?: string; plan?: string; deviceId?: string };
   } catch {
     return json({ error: "JSON inválido." }, 400);
   }
@@ -76,6 +92,16 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
     return json({ error: "Selecione um plano válido: annual ou lifetime." }, 400);
   }
   const plan = body.plan;
+  const deviceId = body.deviceId;
+  if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
+
+  const existingLicenseRaw = await env.ORDERS.get(`license:${uid}`);
+  if (existingLicenseRaw) {
+    const existingLicense = JSON.parse(existingLicenseRaw) as LicenseRecord;
+    if (existingLicense.deviceId !== deviceId) {
+      return json({ error: "Esta conta já possui uma licença vinculada a outro aparelho." }, 409);
+    }
+  }
 
   const email = typeof body.email === "string" ? body.email.trim() : "";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -131,8 +157,10 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
     orderId,
     uid,
     plan,
+    deviceId,
     paymentId: String(payment.id),
     status: "pending",
+    activationStatus: "waiting_payment",
     amountCents: priceCents,
     createdAt: now,
     updatedAt: now
@@ -144,6 +172,7 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
     orderId,
     paymentId: String(payment.id),
     status: "pending",
+    activationStatus: "waiting_payment",
     plan,
     amount,
     qrCode: pix?.qr_code || null,
@@ -177,6 +206,49 @@ async function verifyWebhookSignature(request: Request, env: Env, paymentId: str
   let diff = 0;
   for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ v1.charCodeAt(i);
   return diff === 0;
+}
+
+
+function addOneYear(date: Date): Date {
+  const result = new Date(date);
+  result.setUTCFullYear(result.getUTCFullYear() + 1);
+  return result;
+}
+
+async function activateApprovedOrder(env: Env, order: OrderRecord): Promise<void> {
+  const licenseKey = `license:${order.uid}`;
+  const existingRaw = await env.ORDERS.get(licenseKey);
+  const existing = existingRaw ? JSON.parse(existingRaw) as LicenseRecord : null;
+
+  if (existing && existing.deviceId !== order.deviceId) {
+    order.activationStatus = "device_conflict";
+    order.updatedAt = new Date().toISOString();
+    await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
+    return;
+  }
+
+  const now = new Date();
+  let license: LicenseRecord;
+  if (existing?.plan === "lifetime" || order.plan === "lifetime") {
+    license = {
+      uid: order.uid, deviceId: order.deviceId, plan: "lifetime",
+      status: "active", activatedAt: existing?.activatedAt || now.toISOString(),
+      expiresAt: null, lastOrderId: order.orderId
+    };
+  } else {
+    const oldExpiry = existing?.expiresAt ? new Date(existing.expiresAt) : now;
+    const base = oldExpiry > now ? oldExpiry : now;
+    license = {
+      uid: order.uid, deviceId: order.deviceId, plan: "annual",
+      status: "active", activatedAt: existing?.activatedAt || now.toISOString(),
+      expiresAt: addOneYear(base).toISOString(), lastOrderId: order.orderId
+    };
+  }
+
+  await env.ORDERS.put(licenseKey, JSON.stringify(license));
+  order.activationStatus = "activated";
+  order.updatedAt = now.toISOString();
+  await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
 }
 
 async function handleWebhook(request: Request, env: Env): Promise<Response> {
@@ -217,8 +289,7 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     Math.round((payment.transaction_amount || 0) * 100) === order.amountCents
   ) {
     order.status = "approved";
-    order.updatedAt = new Date().toISOString();
-    await env.ORDERS.put(key, JSON.stringify(order));
+    await activateApprovedOrder(env, order);
   } else if (payment.status === "rejected" || payment.status === "cancelled") {
     order.status = payment.status;
     order.updatedAt = new Date().toISOString();
@@ -227,6 +298,40 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
 
   // A aprovação do pagamento ainda NÃO ativa a licença nem libera o aplicativo.
   return json({ received: true });
+}
+
+
+async function getOrder(env: Env, uid: string, orderId: string): Promise<Response> {
+  const raw = await env.ORDERS.get(`order:${orderId}`);
+  if (!raw) return json({ error: "Pedido não encontrado." }, 404);
+  const order = JSON.parse(raw) as OrderRecord;
+  if (order.uid !== uid) return json({ error: "Acesso negado." }, 403);
+  return json({
+    orderId: order.orderId,
+    status: order.status,
+    activationStatus: order.activationStatus || "waiting_payment",
+    plan: order.plan,
+    amountCents: order.amountCents,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt
+  });
+}
+
+async function getLicense(request: Request, env: Env, uid: string): Promise<Response> {
+  const deviceId = new URL(request.url).searchParams.get("deviceId");
+  if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
+  const raw = await env.ORDERS.get(`license:${uid}`);
+  if (!raw) return json({ active: false, reason: "not_found" });
+  const license = JSON.parse(raw) as LicenseRecord;
+  if (license.deviceId !== deviceId) return json({ active: false, reason: "device_mismatch" }, 403);
+  const expired = license.expiresAt !== null && new Date(license.expiresAt).getTime() <= Date.now();
+  return json({
+    active: !expired,
+    reason: expired ? "expired" : "active",
+    plan: license.plan,
+    expiresAt: license.expiresAt,
+    activatedAt: license.activatedAt
+  });
 }
 
 export default {
@@ -245,6 +350,13 @@ export default {
       const uid = await authenticatedUid(request, env);
       if (!uid) response = json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
       else response = await createPix(request, env, uid);
+    } else if (url.pathname.startsWith("/api/orders/") && request.method === "GET") {
+      const uid = await authenticatedUid(request, env);
+      const orderId = decodeURIComponent(url.pathname.slice("/api/orders/".length));
+      response = uid ? await getOrder(env, uid, orderId) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
+    } else if (url.pathname === "/api/license" && request.method === "GET") {
+      const uid = await authenticatedUid(request, env);
+      response = uid ? await getLicense(request, env, uid) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else {
       response = json({ error: "Rota não encontrada." }, 404);
     }
