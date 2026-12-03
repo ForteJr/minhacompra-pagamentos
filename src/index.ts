@@ -105,6 +105,9 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
   const deviceLicenseRaw = await env.ORDERS.get(`license:device:${deviceId}`);
   if (deviceLicenseRaw) {
     const deviceLicense = JSON.parse(deviceLicenseRaw) as LicenseRecord;
+    if (deviceLicense.uid !== uid) {
+      return json({ error: "Este aparelho já está vinculado a outra conta." }, 409);
+    }
     if (deviceLicense.plan === "lifetime" && plan === "annual") {
       return json({ error: "Este aparelho já possui uma licença permanente ativa." }, 409);
     }
@@ -241,7 +244,7 @@ async function activateApprovedOrder(env: Env, order: OrderRecord): Promise<void
     return;
   }
 
-  if (existing && existing.deviceId !== order.deviceId) {
+  if (existing && (existing.deviceId !== order.deviceId || existing.uid !== order.uid)) {
     order.activationStatus = "device_conflict";
     order.updatedAt = new Date().toISOString();
     await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
@@ -318,7 +321,7 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     await env.ORDERS.put(key, JSON.stringify(order));
   }
 
-  // A aprovação do pagamento ainda NÃO ativa a licença nem libera o aplicativo.
+  // A licença é registrada após confirmação do pagamento; a liberação efetiva depende do app validar este registro.
   return json({ received: true });
 }
 
@@ -339,12 +342,13 @@ async function getOrder(env: Env, uid: string, orderId: string): Promise<Respons
   });
 }
 
-async function getLicense(request: Request, env: Env): Promise<Response> {
+async function getLicense(request: Request, env: Env, uid: string): Promise<Response> {
   const deviceId = new URL(request.url).searchParams.get("deviceId");
   if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
   const raw = await env.ORDERS.get(`license:device:${deviceId}`);
   if (!raw) return json({ active: false, reason: "not_found" });
   const license = JSON.parse(raw) as LicenseRecord;
+  if (license.uid !== uid) return json({ active: false, reason: "account_mismatch" }, 403);
   if (license.deviceId !== deviceId) return json({ active: false, reason: "device_mismatch" }, 403);
   const expired = license.expiresAt !== null && new Date(license.expiresAt).getTime() <= Date.now();
   return json({
@@ -378,7 +382,7 @@ export default {
       response = uid ? await getOrder(env, uid, orderId) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else if (url.pathname === "/api/license" && request.method === "GET") {
       const uid = await authenticatedUid(request, env);
-      response = uid ? await getLicense(request, env) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
+      response = uid ? await getLicense(request, env, uid) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else {
       response = json({ error: "Rota não encontrada." }, 404);
     }
