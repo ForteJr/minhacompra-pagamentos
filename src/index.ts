@@ -220,6 +220,14 @@ async function activateApprovedOrder(env: Env, order: OrderRecord): Promise<void
   const existingRaw = await env.ORDERS.get(licenseKey);
   const existing = existingRaw ? JSON.parse(existingRaw) as LicenseRecord : null;
 
+  // Webhooks podem ser reenviados: não estender duas vezes o mesmo pedido anual.
+  if (existing?.lastOrderId === order.orderId) {
+    order.activationStatus = "activated";
+    order.updatedAt = new Date().toISOString();
+    await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
+    return;
+  }
+
   if (existing && existing.deviceId !== order.deviceId) {
     order.activationStatus = "device_conflict";
     order.updatedAt = new Date().toISOString();
