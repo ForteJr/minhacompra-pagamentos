@@ -50,7 +50,7 @@ export async function migrateLegacyKvToD1(
 
   let cursor: string | undefined;
   do {
-    const page = await kv.list({ prefix: "license:device:", cursor, limit: 1000 });
+    const page: { keys: Array<{ name: string }>; list_complete: boolean; cursor?: string } = await kv.list({ prefix: "license:device:", cursor, limit: 1000 });
     for (const item of page.keys) {
       report.scannedLicenses++;
       const key = item.name;
@@ -140,7 +140,7 @@ export async function migrateLegacyKvToD1(
 
   cursor = undefined;
   do {
-    const page = await kv.list({ prefix: "trial:device:", cursor, limit: 1000 });
+    const page: { keys: Array<{ name: string }>; list_complete: boolean; cursor?: string } = await kv.list({ prefix: "trial:device:", cursor, limit: 1000 });
     for (const item of page.keys) {
       report.scannedTrials++;
       const key = item.name;
