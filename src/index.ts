@@ -33,6 +33,7 @@ type LicenseRecord = {
 };
 
 type TrialRecord = {
+  uid: string;
   deviceId: string;
   startedAt: string;
   expiresAt: string;
@@ -361,7 +362,7 @@ async function getOrder(env: Env, uid: string, orderId: string): Promise<Respons
   });
 }
 
-async function registerTrial(request: Request, env: Env): Promise<Response> {
+async function registerTrial(request: Request, env: Env, uid: string): Promise<Response> {
   let body: { deviceId?: string; startedAt?: string };
   try {
     body = await request.json() as { deviceId?: string; startedAt?: string };
@@ -379,6 +380,13 @@ async function registerTrial(request: Request, env: Env): Promise<Response> {
 
   if (existingRaw) {
     trial = JSON.parse(existingRaw) as TrialRecord;
+    // Registros antigos sem UID são vinculados à primeira conta autenticada que os validar.
+    if (!trial.uid) {
+      trial.uid = uid;
+      await env.ORDERS.put(key, JSON.stringify(trial));
+    } else if (trial.uid !== uid) {
+      return json({ error: "Este aparelho já iniciou o teste gratuito em outra conta." }, 409);
+    }
   } else {
     const now = new Date();
     let startedAt = now;
@@ -390,6 +398,7 @@ async function registerTrial(request: Request, env: Env): Promise<Response> {
     }
     const expiresAt = new Date(startedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
     trial = {
+      uid,
       deviceId,
       startedAt: startedAt.toISOString(),
       expiresAt: expiresAt.toISOString(),
@@ -451,7 +460,7 @@ export default {
       response = uid ? await getLicense(request, env, uid) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else if (url.pathname === "/api/trial" && request.method === "POST") {
       const uid = await authenticatedUid(request, env);
-      response = uid ? await registerTrial(request, env) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
+      response = uid ? await registerTrial(request, env, uid) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else {
       response = json({ error: "Rota não encontrada." }, 404);
     }
