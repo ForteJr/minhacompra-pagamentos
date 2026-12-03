@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS activation_events (
   device_id TEXT NOT NULL,
   plan TEXT NOT NULL CHECK (plan IN ('annual', 'lifetime')),
   outcome TEXT NOT NULL CHECK (outcome IN ('activated', 'device_conflict')),
+  claim_token TEXT NOT NULL,
   processed_at TEXT NOT NULL
 );
 
