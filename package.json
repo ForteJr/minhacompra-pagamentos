@@ -1,0 +1,19 @@
+{
+  "name": "minhacompra-pagamentos",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20261203.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.50.0"
+  },
+  "dependencies": {
+    "jose": "^6.1.0"
+  }
+}
