@@ -32,6 +32,13 @@ type LicenseRecord = {
   lastOrderId: string;
 };
 
+type TrialRecord = {
+  deviceId: string;
+  startedAt: string;
+  expiresAt: string;
+  createdAt: string;
+};
+
 const firebaseKeys = createRemoteJWKSet(
   new URL("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com")
 );
@@ -354,6 +361,53 @@ async function getOrder(env: Env, uid: string, orderId: string): Promise<Respons
   });
 }
 
+async function registerTrial(request: Request, env: Env): Promise<Response> {
+  let body: { deviceId?: string; startedAt?: string };
+  try {
+    body = await request.json() as { deviceId?: string; startedAt?: string };
+  } catch {
+    return json({ error: "JSON inválido." }, 400);
+  }
+  const deviceId = body.deviceId;
+  if (!validDeviceId(deviceId)) {
+    return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
+  }
+
+  const key = `trial:device:${deviceId}`;
+  const existingRaw = await env.ORDERS.get(key);
+  let trial: TrialRecord;
+
+  if (existingRaw) {
+    trial = JSON.parse(existingRaw) as TrialRecord;
+  } else {
+    const now = new Date();
+    let startedAt = now;
+    if (body.startedAt) {
+      const supplied = new Date(body.startedAt);
+      if (!Number.isNaN(supplied.getTime()) && supplied.getTime() <= now.getTime() + 5 * 60 * 1000) {
+        startedAt = supplied;
+      }
+    }
+    const expiresAt = new Date(startedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
+    trial = {
+      deviceId,
+      startedAt: startedAt.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+      createdAt: now.toISOString()
+    };
+    await env.ORDERS.put(key, JSON.stringify(trial));
+  }
+
+  const expired = new Date(trial.expiresAt).getTime() <= Date.now();
+  return json({
+    allowed: !expired,
+    status: expired ? "expired" : "trial",
+    startedAt: trial.startedAt,
+    expiresAt: trial.expiresAt,
+    daysRemaining: Math.max(0, Math.ceil((new Date(trial.expiresAt).getTime() - Date.now()) / 86400000))
+  });
+}
+
 async function getLicense(request: Request, env: Env, uid: string): Promise<Response> {
   const deviceId = new URL(request.url).searchParams.get("deviceId");
   if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
@@ -395,6 +449,9 @@ export default {
     } else if (url.pathname === "/api/license" && request.method === "GET") {
       const uid = await authenticatedUid(request, env);
       response = uid ? await getLicense(request, env, uid) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
+    } else if (url.pathname === "/api/trial" && request.method === "POST") {
+      const uid = await authenticatedUid(request, env);
+      response = uid ? await registerTrial(request, env) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else {
       response = json({ error: "Rota não encontrada." }, 404);
     }
