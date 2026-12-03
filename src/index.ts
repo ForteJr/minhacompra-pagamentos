@@ -1,0 +1,242 @@
+import { createRemoteJWKSet, jwtVerify } from "jose";
+
+interface Env {
+  ORDERS: KVNamespace;
+  MP_ACCESS_TOKEN: string;
+  MP_WEBHOOK_SECRET: string;
+  LICENSE_PRICE_CENTS: string;
+  FIREBASE_PROJECT_ID: string;
+}
+
+type OrderRecord = {
+  orderId: string;
+  uid: string;
+  paymentId?: string;
+  status: "pending" | "approved" | "rejected" | "cancelled";
+  amountCents: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+const firebaseKeys = createRemoteJWKSet(
+  new URL("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com")
+);
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
+}
+
+function corsHeaders(request: Request): Headers {
+  const origin = request.headers.get("Origin");
+  const headers = new Headers({
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Request-Id",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin"
+  });
+  // App Android nativo não depende de CORS. Para chamadas web, refletimos a origem.
+  if (origin) headers.set("Access-Control-Allow-Origin", origin);
+  return headers;
+}
+
+async function authenticatedUid(request: Request, env: Env): Promise<string | null> {
+  const header = request.headers.get("Authorization") || "";
+  if (!header.startsWith("Bearer ")) return null;
+
+  try {
+    const token = header.slice(7);
+    const { payload } = await jwtVerify(token, firebaseKeys, {
+      issuer: `https://securetoken.google.com/${env.FIREBASE_PROJECT_ID}`,
+      audience: env.FIREBASE_PROJECT_ID
+    });
+    if (typeof payload.sub !== "string" || !payload.sub) return null;
+    return payload.sub;
+  } catch {
+    return null;
+  }
+}
+
+async function createPix(request: Request, env: Env, uid: string): Promise<Response> {
+  let body: { email?: string };
+  try {
+    body = await request.json() as { email?: string };
+  } catch {
+    return json({ error: "JSON inválido." }, 400);
+  }
+
+  const email = typeof body.email === "string" ? body.email.trim() : "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return json({ error: "Informe um e-mail válido para o pagamento." }, 400);
+  }
+
+  const priceCents = Number(env.LICENSE_PRICE_CENTS);
+  if (!Number.isSafeInteger(priceCents) || priceCents < 100) {
+    return json({ error: "Preço da licença ainda não configurado no servidor." }, 503);
+  }
+  if (!env.MP_ACCESS_TOKEN) return json({ error: "Credencial do Mercado Pago não configurada." }, 503);
+
+  const orderId = crypto.randomUUID();
+  const amount = Number((priceCents / 100).toFixed(2));
+  const now = new Date().toISOString();
+
+  const mpResponse = await fetch("https://api.mercadopago.com/v1/payments", {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${env.MP_ACCESS_TOKEN}`,
+      "Content-Type": "application/json",
+      "X-Idempotency-Key": orderId
+    },
+    body: JSON.stringify({
+      transaction_amount: amount,
+      description: "Licença permanente MinhaCompra",
+      payment_method_id: "pix",
+      payer: { email },
+      external_reference: orderId,
+      notification_url: "https://minhacompra-pagamentos.forte-jr.workers.dev/api/webhook"
+    })
+  });
+
+  const payment = await mpResponse.json() as {
+    id?: number;
+    status?: string;
+    message?: string;
+    point_of_interaction?: {
+      transaction_data?: { qr_code?: string; qr_code_base64?: string; ticket_url?: string };
+    };
+  };
+
+  if (!mpResponse.ok || !payment.id) {
+    return json({ error: "Não foi possível criar o PIX.", details: payment.message || "Falha no provedor." }, 502);
+  }
+
+  const record: OrderRecord = {
+    orderId,
+    uid,
+    paymentId: String(payment.id),
+    status: "pending",
+    amountCents: priceCents,
+    createdAt: now,
+    updatedAt: now
+  };
+  await env.ORDERS.put(`order:${orderId}`, JSON.stringify(record));
+
+  const pix = payment.point_of_interaction?.transaction_data;
+  return json({
+    orderId,
+    paymentId: String(payment.id),
+    status: "pending",
+    amount,
+    qrCode: pix?.qr_code || null,
+    qrCodeBase64: pix?.qr_code_base64 || null,
+    ticketUrl: pix?.ticket_url || null
+  }, 201);
+}
+
+async function verifyWebhookSignature(request: Request, env: Env, paymentId: string): Promise<boolean> {
+  const signature = request.headers.get("x-signature") || "";
+  const requestId = request.headers.get("x-request-id") || "";
+  const parts = Object.fromEntries(signature.split(",").map(part => {
+    const [key, ...value] = part.trim().split("=");
+    return [key, value.join("=")];
+  }));
+  const ts = parts.ts;
+  const v1 = parts.v1;
+  if (!ts || !v1 || !requestId || !env.MP_WEBHOOK_SECRET) return false;
+
+  const manifest = `id:${paymentId};request-id:${requestId};ts:${ts};`;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(env.MP_WEBHOOK_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(manifest)));
+  const expected = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+  if (expected.length !== v1.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ v1.charCodeAt(i);
+  return diff === 0;
+}
+
+async function handleWebhook(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const body = await request.json().catch(() => ({})) as { data?: { id?: string | number }; type?: string };
+  const paymentId = String(body.data?.id || url.searchParams.get("data.id") || "");
+  if (!paymentId) return json({ received: true });
+
+  if (!await verifyWebhookSignature(request, env, paymentId)) {
+    return json({ error: "Assinatura do webhook inválida." }, 401);
+  }
+
+  const lookup = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+    headers: { "Authorization": `Bearer ${env.MP_ACCESS_TOKEN}` }
+  });
+  if (!lookup.ok) return json({ error: "Não foi possível consultar o pagamento." }, 502);
+
+  const payment = await lookup.json() as {
+    id?: number;
+    status?: string;
+    external_reference?: string;
+    transaction_amount?: number;
+    currency_id?: string;
+  };
+  const orderId = payment.external_reference;
+  if (!orderId) return json({ received: true });
+
+  const key = `order:${orderId}`;
+  const raw = await env.ORDERS.get(key);
+  if (!raw) return json({ received: true });
+  const order = JSON.parse(raw) as OrderRecord;
+
+  // Só marca como aprovado após consulta direta à API e conferência de valor/moeda/ID.
+  if (
+    String(payment.id) === order.paymentId &&
+    payment.status === "approved" &&
+    payment.currency_id === "BRL" &&
+    Math.round((payment.transaction_amount || 0) * 100) === order.amountCents
+  ) {
+    order.status = "approved";
+    order.updatedAt = new Date().toISOString();
+    await env.ORDERS.put(key, JSON.stringify(order));
+  } else if (payment.status === "rejected" || payment.status === "cancelled") {
+    order.status = payment.status;
+    order.updatedAt = new Date().toISOString();
+    await env.ORDERS.put(key, JSON.stringify(order));
+  }
+
+  // A aprovação do pagamento ainda NÃO ativa a licença nem libera o aplicativo.
+  return json({ received: true });
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const cors = corsHeaders(request);
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+
+    const url = new URL(request.url);
+    let response: Response;
+
+    if (url.pathname === "/health" && request.method === "GET") {
+      response = json({ ok: true, service: "minhacompra-pagamentos" });
+    } else if (url.pathname === "/api/webhook" && request.method === "POST") {
+      response = await handleWebhook(request, env);
+    } else if (url.pathname === "/api/pix" && request.method === "POST") {
+      const uid = await authenticatedUid(request, env);
+      if (!uid) response = json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
+      else response = await createPix(request, env, uid);
+    } else {
+      response = json({ error: "Rota não encontrada." }, 404);
+    }
+
+    const headers = new Headers(response.headers);
+    cors.forEach((value, key) => headers.set(key, value));
+    return new Response(response.body, { status: response.status, headers });
+  }
+};
