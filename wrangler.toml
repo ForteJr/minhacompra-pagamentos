@@ -1,0 +1,12 @@
+name = "minhacompra-pagamentos"
+main = "src/index.ts"
+compatibility_date = "2026-12-03"
+
+# Antes de implantar, crie um namespace KV na Cloudflare e substitua o ID abaixo.
+[[kv_namespaces]]
+binding = "ORDERS"
+id = "SUBSTITUIR_PELO_ID_DO_KV"
+
+[vars]
+FIREBASE_PROJECT_ID = "minhacompra-4f16b"
+# Defina LICENSE_PRICE_CENTS nas variáveis do Worker (ex.: 1990 = R$ 19,90).
