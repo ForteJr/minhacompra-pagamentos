@@ -5,7 +5,7 @@ compatibility_date = "2026-12-03"
 # Antes de implantar, crie um namespace KV na Cloudflare e substitua o ID abaixo.
 [[kv_namespaces]]
 binding = "ORDERS"
-id = "SUBSTITUIR_PELO_ID_DO_KV"
+id = "877f6ef7a0124f2d84badf5e89b04a20"
 
 [vars]
 FIREBASE_PROJECT_ID = "minhacompra-4f16b"
