@@ -90,19 +90,22 @@ export async function activateApprovedOrderD1(
       )
     ]);
   } catch (error) {
-    // A UNIQUE(uid) collision means this account is already bound to another device.
+    // Repetição do mesmo pedido: devolve o resultado já registrado.
     const priorEvent = await db.prepare(
       "SELECT outcome FROM activation_events WHERE order_id = ?"
     ).bind(order.orderId).first<{ outcome: "activated" | "device_conflict" }>();
     if (priorEvent) return priorEvent.outcome;
 
-    await db.prepare(
-      `INSERT INTO activation_events
-        (order_id, payment_id, uid, device_id, plan, outcome, claim_token, processed_at)
-       VALUES (?, ?, ?, ?, ?, 'device_conflict', ?, ?)
-       ON CONFLICT(order_id) DO NOTHING`
-    ).bind(order.orderId, order.paymentId, order.uid, order.deviceId, order.plan, claimToken, now).run();
-    return "device_conflict";
+    // Um payment_id não pode ser reutilizado por outro pedido.
+    const paymentOwner = await db.prepare(
+      "SELECT order_id FROM activation_events WHERE payment_id = ?"
+    ).bind(order.paymentId).first<{ order_id: string }>();
+    if (paymentOwner && paymentOwner.order_id !== order.orderId) {
+      return "device_conflict";
+    }
+
+    // Erros operacionais do D1 devem subir, não virar falso conflito de aparelho.
+    throw error;
   }
 
   const event = await db.prepare(
