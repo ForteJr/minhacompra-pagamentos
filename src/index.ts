@@ -95,7 +95,7 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
   const deviceId = body.deviceId;
   if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
 
-  const existingLicenseRaw = await env.ORDERS.get(`license:${uid}`);
+  const existingLicenseRaw = await env.ORDERS.get(`license:uid:${uid}`);
   if (existingLicenseRaw) {
     const existingLicense = JSON.parse(existingLicenseRaw) as LicenseRecord;
     if (existingLicense.deviceId !== deviceId) {
@@ -216,7 +216,7 @@ function addOneYear(date: Date): Date {
 }
 
 async function activateApprovedOrder(env: Env, order: OrderRecord): Promise<void> {
-  const licenseKey = `license:${order.uid}`;
+  const licenseKey = `license:device:${order.deviceId}`;
   const existingRaw = await env.ORDERS.get(licenseKey);
   const existing = existingRaw ? JSON.parse(existingRaw) as LicenseRecord : null;
 
@@ -254,6 +254,7 @@ async function activateApprovedOrder(env: Env, order: OrderRecord): Promise<void
   }
 
   await env.ORDERS.put(licenseKey, JSON.stringify(license));
+  await env.ORDERS.put(`license:uid:${order.uid}`, JSON.stringify(license));
   order.activationStatus = "activated";
   order.updatedAt = now.toISOString();
   await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
@@ -325,10 +326,10 @@ async function getOrder(env: Env, uid: string, orderId: string): Promise<Respons
   });
 }
 
-async function getLicense(request: Request, env: Env, uid: string): Promise<Response> {
+async function getLicense(request: Request, env: Env): Promise<Response> {
   const deviceId = new URL(request.url).searchParams.get("deviceId");
   if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
-  const raw = await env.ORDERS.get(`license:${uid}`);
+  const raw = await env.ORDERS.get(`license:device:${deviceId}`);
   if (!raw) return json({ active: false, reason: "not_found" });
   const license = JSON.parse(raw) as LicenseRecord;
   if (license.deviceId !== deviceId) return json({ active: false, reason: "device_mismatch" }, 403);
@@ -364,7 +365,7 @@ export default {
       response = uid ? await getOrder(env, uid, orderId) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else if (url.pathname === "/api/license" && request.method === "GET") {
       const uid = await authenticatedUid(request, env);
-      response = uid ? await getLicense(request, env, uid) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
+      response = uid ? await getLicense(request, env) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else {
       response = json({ error: "Rota não encontrada." }, 404);
     }
