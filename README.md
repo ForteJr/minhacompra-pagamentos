@@ -33,3 +33,8 @@ npm run dev
 ```
 
 A implantação é feita com `npm run deploy` após configurar KV e Secrets.
+
+
+## Histórico de implantação
+
+- Commit de preparação para iniciar a primeira compilação automática pela integração Cloudflare Builds.
