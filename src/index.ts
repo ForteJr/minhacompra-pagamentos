@@ -323,7 +323,11 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
 
   const key = `order:${orderId}`;
   const raw = await env.ORDERS.get(key);
-  if (!raw) return json({ received: true });
+  if (!raw) {
+    // O pedido pode ainda não ter sido gravado quando o webhook chega.
+    // Responder com erro temporário solicita nova tentativa do provedor.
+    return json({ error: "Pedido ainda não disponível; tente novamente." }, 503);
+  }
   const order = JSON.parse(raw) as OrderRecord;
 
   // Só marca como aprovado após consulta direta à API e conferência de valor/moeda/ID.
