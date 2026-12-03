@@ -279,8 +279,20 @@ async function activateApprovedOrder(env: Env, order: OrderRecord): Promise<void
 async function handleWebhook(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const body = await request.json().catch(() => ({})) as { data?: { id?: string | number }; type?: string };
-  const paymentId = String(body.data?.id || url.searchParams.get("data.id") || "");
-  if (!paymentId) return json({ received: true });
+  const queryType = url.searchParams.get("type");
+  const queryPaymentId = url.searchParams.get("data.id") || "";
+  // Para o tópico Pagamentos, o Mercado Pago documenta data.id na query string
+  // como o identificador usado no manifesto da assinatura.
+  if (queryType !== "payment" || !queryPaymentId) {
+    return json({ error: "Notificação de pagamento inválida ou incompleta." }, 400);
+  }
+  const paymentId = queryPaymentId.toLowerCase();
+  if (body.type && body.type !== "payment") {
+    return json({ error: "Tipo de notificação não permitido." }, 400);
+  }
+  if (body.data?.id !== undefined && String(body.data.id).toLowerCase() !== paymentId) {
+    return json({ error: "Identificador do pagamento divergente." }, 400);
+  }
 
   if (!await verifyWebhookSignature(request, env, paymentId)) {
     return json({ error: "Assinatura do webhook inválida." }, 401);
