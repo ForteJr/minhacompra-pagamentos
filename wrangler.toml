@@ -9,4 +9,5 @@ id = "877f6ef7a0124f2d84badf5e89b04a20"
 
 [vars]
 FIREBASE_PROJECT_ID = "minhacompra-4f16b"
-# Defina LICENSE_PRICE_CENTS nas variáveis do Worker (ex.: 1990 = R$ 19,90).
+LICENSE_ANNUAL_PRICE_CENTS = "990"
+LICENSE_LIFETIME_PRICE_CENTS = "2990"
