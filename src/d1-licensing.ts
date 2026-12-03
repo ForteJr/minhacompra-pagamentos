@@ -60,6 +60,46 @@ export async function activateApprovedOrderD1(
   const now = new Date().toISOString();
   const claimToken = crypto.randomUUID();
 
+  // Nunca reaplicar um pedido que já consta como último pedido da licença.
+  // Isso protege licenças importadas do KV, cujo histórico pode não existir em activation_events.
+  const paymentOwner = await db.prepare(
+    "SELECT order_id FROM activation_events WHERE payment_id = ?"
+  ).bind(order.paymentId).first<{ order_id: string }>();
+  if (paymentOwner && paymentOwner.order_id !== order.orderId) return "device_conflict";
+
+  const priorEvent = await db.prepare(
+    "SELECT payment_id, uid, device_id, plan, outcome FROM activation_events WHERE order_id = ?"
+  ).bind(order.orderId).first<{ payment_id: string; uid: string; device_id: string; plan: "annual" | "lifetime"; outcome: "activated" | "device_conflict" }>();
+  if (priorEvent && (priorEvent.payment_id !== order.paymentId || priorEvent.uid !== order.uid ||
+      priorEvent.device_id !== order.deviceId || priorEvent.plan !== order.plan)) {
+    return "device_conflict";
+  }
+
+  const currentLicense = await db.prepare(
+    "SELECT uid, device_id, last_order_id FROM licenses WHERE device_id = ?"
+  ).bind(order.deviceId).first<{ uid: string; device_id: string; last_order_id: string }>();
+  if (currentLicense?.uid === order.uid && currentLicense.device_id === order.deviceId &&
+      currentLicense.last_order_id === order.orderId) {
+    // Reconstrói o marcador de idempotência quando a licença veio do KV legado.
+    await db.prepare(
+      "INSERT INTO activation_events (order_id, payment_id, uid, device_id, plan, outcome, claim_token, processed_at) " +
+      "VALUES (?, ?, ?, ?, ?, 'activated', ?, ?) " +
+      "ON CONFLICT(order_id) DO UPDATE SET outcome = 'activated' " +
+      "WHERE activation_events.payment_id = excluded.payment_id " +
+      "AND activation_events.uid = excluded.uid " +
+      "AND activation_events.device_id = excluded.device_id " +
+      "AND activation_events.plan = excluded.plan"
+    ).bind(order.orderId, order.paymentId, order.uid, order.deviceId, order.plan, claimToken, now).run();
+    const confirmed = await db.prepare(
+      "SELECT outcome FROM activation_events WHERE order_id = ? AND payment_id = ? AND uid = ? AND device_id = ? AND plan = ?"
+    ).bind(order.orderId, order.paymentId, order.uid, order.deviceId, order.plan)
+      .first<{ outcome: "activated" | "device_conflict" }>();
+    if (confirmed?.outcome === "activated") return "activated";
+    return "device_conflict";
+  }
+
+  if (priorEvent?.outcome === "activated") return "activated";
+
   try {
     await db.batch([
       db.prepare(
