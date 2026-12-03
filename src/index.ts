@@ -102,6 +102,13 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
       return json({ error: "Esta conta já possui uma licença vinculada a outro aparelho." }, 409);
     }
   }
+  const deviceLicenseRaw = await env.ORDERS.get(`license:device:${deviceId}`);
+  if (deviceLicenseRaw) {
+    const deviceLicense = JSON.parse(deviceLicenseRaw) as LicenseRecord;
+    if (deviceLicense.plan === "lifetime" && plan === "annual") {
+      return json({ error: "Este aparelho já possui uma licença permanente ativa." }, 409);
+    }
+  }
 
   const email = typeof body.email === "string" ? body.email.trim() : "";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -216,6 +223,12 @@ function addOneYear(date: Date): Date {
 }
 
 async function activateApprovedOrder(env: Env, order: OrderRecord): Promise<void> {
+  if (!validDeviceId(order.deviceId)) {
+    order.activationStatus = "device_conflict";
+    order.updatedAt = new Date().toISOString();
+    await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
+    return;
+  }
   const licenseKey = `license:device:${order.deviceId}`;
   const existingRaw = await env.ORDERS.get(licenseKey);
   const existing = existingRaw ? JSON.parse(existingRaw) as LicenseRecord : null;
