@@ -1,6 +1,6 @@
 name = "minhacompra-pagamentos-test"
 main = "src/index.ts"
-compatibility_date = "2026-12-03"
+compatibility_date = "2025-09-06"
 
 [[d1_databases]]
 binding = "DB"
