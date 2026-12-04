@@ -1,0 +1,35 @@
+name: Preparar lockfile de dependências
+
+on:
+  push:
+    branches:
+      - licenciamento-seguro
+    paths:
+      - package.json
+      - .github/workflows/prepare-lockfile.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lockfile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Gerar package-lock sem executar scripts
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Validar formato do lockfile
+        run: node -e 'const p=require("./package-lock.json"); if(p.lockfileVersion!==3 || !p.packages?.[""]) process.exit(1); console.log("Lockfile v"+p.lockfileVersion+" válido; pacotes:",Object.keys(p.packages).length)'
+      - name: Publicar lockfile como artefato de revisão
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-lock-review
+          path: package-lock.json
+          if-no-files-found: error
+          retention-days: 7
