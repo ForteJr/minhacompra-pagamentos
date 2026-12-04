@@ -8,5 +8,8 @@ export default defineConfig({
         configPath: "./wrangler.test.toml"
       }
     })
-  ]
+  ],
+  test: {
+    include: ["tests/integration/**/*.integration.test.ts"]
+  }
 });
