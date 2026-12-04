@@ -160,4 +160,63 @@ describe("licenciamento com D1 local real", () => {
     expect(license.active).toBe(true);
     expect((await getLicenseD1(db, "uid-b", "device-shared")).active).toBe(false);
   });
+
+  it("renova plano anual em um novo pedido sem perder o prazo anterior", async () => {
+    const first = {
+      orderId: "order-renewal-1",
+      paymentId: "payment-renewal-1",
+      uid: "uid-renewal",
+      deviceId: "device-renewal",
+      plan: "annual" as const
+    };
+    const second = {
+      ...first,
+      orderId: "order-renewal-2",
+      paymentId: "payment-renewal-2"
+    };
+
+    expect(await activateApprovedOrderD1(db, first)).toBe("activated");
+    const before = await db.prepare(
+      "SELECT expires_at FROM licenses WHERE device_id = ?"
+    ).bind(first.deviceId).first<{ expires_at: string }>();
+    expect(before?.expires_at).toBeTruthy();
+
+    expect(await activateApprovedOrderD1(db, second)).toBe("activated");
+    const after = await db.prepare(
+      "SELECT expires_at, last_order_id FROM licenses WHERE device_id = ?"
+    ).bind(first.deviceId).first<{ expires_at: string; last_order_id: string }>();
+
+    expect(after?.last_order_id).toBe(second.orderId);
+    expect(new Date(after!.expires_at).getTime()).toBeGreaterThanOrEqual(
+      new Date(before!.expires_at).getTime() + 364 * 86400000
+    );
+  });
+
+  it("webhooks simultâneos do mesmo pedido ativam uma única vez", async () => {
+    const order = {
+      orderId: "order-concurrent",
+      paymentId: "payment-concurrent",
+      uid: "uid-concurrent",
+      deviceId: "device-concurrent",
+      plan: "annual" as const
+    };
+
+    const results = await Promise.all([
+      activateApprovedOrderD1(db, order),
+      activateApprovedOrderD1(db, order)
+    ]);
+
+    expect(results).toEqual(["activated", "activated"]);
+    const events = await db.prepare(
+      "SELECT COUNT(*) AS total FROM activation_events WHERE order_id = ?"
+    ).bind(order.orderId).first<{ total: number }>();
+    const license = await db.prepare(
+      "SELECT last_order_id, expires_at FROM licenses WHERE device_id = ?"
+    ).bind(order.deviceId).first<{ last_order_id: string; expires_at: string }>();
+
+    expect(events?.total).toBe(1);
+    expect(license?.last_order_id).toBe(order.orderId);
+    expect(license?.expires_at).toBeTruthy();
+  });
+
 });
