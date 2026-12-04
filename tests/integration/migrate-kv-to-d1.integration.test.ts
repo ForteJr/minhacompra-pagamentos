@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import { migrateLegacyKvToD1 } from "../../src/migrate-kv-to-d1";
 
@@ -56,6 +56,12 @@ const entries = () => ({
 });
 
 beforeAll(createSchema);
+beforeEach(async () => {
+  await db.batch([
+    db.prepare("DELETE FROM licenses WHERE uid = ?").bind(license.uid),
+    db.prepare("DELETE FROM trials WHERE device_id = ?").bind(trial.deviceId)
+  ]);
+});
 
 describe("migração segura de registros KV para D1", () => {
   it("dry-run valida licenças e testes sem gravar no D1", async () => {
