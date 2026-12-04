@@ -1,4 +1,5 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { isAllowedOrigin, paymentMatchesOrder } from "./security";
 
 interface Env {
   ORDERS: KVNamespace;
@@ -7,6 +8,7 @@ interface Env {
   LICENSE_ANNUAL_PRICE_CENTS: string;
   LICENSE_LIFETIME_PRICE_CENTS: string;
   FIREBASE_PROJECT_ID: string;
+  CORS_ALLOWED_ORIGINS?: string;
 }
 
 type OrderRecord = {
@@ -54,7 +56,7 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
-function corsHeaders(request: Request): Headers {
+function corsHeaders(request: Request, env: Env): Headers {
   const origin = request.headers.get("Origin");
   const headers = new Headers({
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -62,8 +64,9 @@ function corsHeaders(request: Request): Headers {
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   });
-  // App Android nativo não depende de CORS. Para chamadas web, refletimos a origem.
-  if (origin) headers.set("Access-Control-Allow-Origin", origin);
+  if (origin && isAllowedOrigin(origin, env.CORS_ALLOWED_ORIGINS)) {
+    headers.set("Access-Control-Allow-Origin", origin);
+  }
   return headers;
 }
 
@@ -330,13 +333,15 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
   }
   const order = JSON.parse(raw) as OrderRecord;
 
-  // Só marca como aprovado após consulta direta à API e conferência de valor/moeda/ID.
-  if (
-    String(payment.id) === order.paymentId &&
-    payment.status === "approved" &&
-    payment.currency_id === "BRL" &&
-    Math.round((payment.transaction_amount || 0) * 100) === order.amountCents
-  ) {
+  // Nenhum status altera o pedido sem confirmar ID, referência, moeda e valor.
+  if (!paymentMatchesOrder(payment, order, paymentId)) {
+    return json({ error: "Pagamento não corresponde ao pedido." }, 409);
+  }
+
+  // Um webhook atrasado nunca rebaixa uma licença já aprovada.
+  if (order.status === "approved") return json({ received: true });
+
+  if (payment.status === "approved") {
     order.status = "approved";
     await activateApprovedOrder(env, order);
   } else if (payment.status === "rejected" || payment.status === "cancelled") {
@@ -441,8 +446,14 @@ async function getLicense(request: Request, env: Env, uid: string): Promise<Resp
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const cors = corsHeaders(request);
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    const cors = corsHeaders(request, env);
+    if (request.method === "OPTIONS") {
+      const origin = request.headers.get("Origin");
+      if (origin && !isAllowedOrigin(origin, env.CORS_ALLOWED_ORIGINS)) {
+        return new Response(null, { status: 403, headers: cors });
+      }
+      return new Response(null, { status: 204, headers: cors });
+    }
 
     const url = new URL(request.url);
     let response: Response;
