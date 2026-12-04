@@ -23,5 +23,7 @@ jobs:
         run: npm install
       - name: Verificar TypeScript
         run: npm run typecheck
-      - name: Executar testes
+      - name: Executar testes unitários
         run: npm test
+      - name: Executar integração com D1 local
+        run: npm run test:integration
