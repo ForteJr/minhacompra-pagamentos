@@ -21,8 +21,8 @@ jobs:
           node-version: 22
       - name: Atualizar npm
         run: npm install --global npm@11.21.3
-      - name: Instalar dependências
-        run: npm install --no-audit --no-fund
+      - name: Instalar dependências travadas pelo lockfile
+        run: npm ci --no-audit --no-fund
       - name: Auditar vulnerabilidades das dependências
         run: |
           npm audit --json > npm-audit.json || true
