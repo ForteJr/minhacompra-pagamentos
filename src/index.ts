@@ -229,63 +229,6 @@ async function verifyWebhookSignature(request: Request, env: Env, paymentId: str
 }
 
 
-function addOneYear(date: Date): Date {
-  const result = new Date(date);
-  result.setUTCFullYear(result.getUTCFullYear() + 1);
-  return result;
-}
-
-async function activateApprovedOrder(env: Env, order: OrderRecord): Promise<void> {
-  if (!validDeviceId(order.deviceId)) {
-    order.activationStatus = "device_conflict";
-    order.updatedAt = new Date().toISOString();
-    await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
-    return;
-  }
-  const licenseKey = `license:device:${order.deviceId}`;
-  const existingRaw = await env.ORDERS.get(licenseKey);
-  const existing = existingRaw ? JSON.parse(existingRaw) as LicenseRecord : null;
-
-  // Webhooks podem ser reenviados: não estender duas vezes o mesmo pedido anual.
-  if (existing?.lastOrderId === order.orderId) {
-    order.activationStatus = "activated";
-    order.updatedAt = new Date().toISOString();
-    await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
-    return;
-  }
-
-  if (existing && (existing.deviceId !== order.deviceId || existing.uid !== order.uid)) {
-    order.activationStatus = "device_conflict";
-    order.updatedAt = new Date().toISOString();
-    await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
-    return;
-  }
-
-  const now = new Date();
-  let license: LicenseRecord;
-  if (existing?.plan === "lifetime" || order.plan === "lifetime") {
-    license = {
-      uid: order.uid, deviceId: order.deviceId, plan: "lifetime",
-      status: "active", activatedAt: existing?.activatedAt || now.toISOString(),
-      expiresAt: null, lastOrderId: order.orderId
-    };
-  } else {
-    const oldExpiry = existing?.expiresAt ? new Date(existing.expiresAt) : now;
-    const base = oldExpiry > now ? oldExpiry : now;
-    license = {
-      uid: order.uid, deviceId: order.deviceId, plan: "annual",
-      status: "active", activatedAt: existing?.activatedAt || now.toISOString(),
-      expiresAt: addOneYear(base).toISOString(), lastOrderId: order.orderId
-    };
-  }
-
-  await env.ORDERS.put(licenseKey, JSON.stringify(license));
-  await env.ORDERS.put(`license:uid:${order.uid}`, JSON.stringify(license));
-  order.activationStatus = "activated";
-  order.updatedAt = now.toISOString();
-  await env.ORDERS.put(`order:${order.orderId}`, JSON.stringify(order));
-}
-
 async function handleWebhook(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const body = await request.json().catch(() => ({})) as { data?: { id?: string | number }; type?: string };
