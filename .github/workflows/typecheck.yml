@@ -23,6 +23,10 @@ jobs:
         run: npm install --global npm@11.21.3
       - name: Instalar dependências
         run: npm install --no-audit --no-fund
+      - name: Auditar vulnerabilidades das dependências
+        run: |
+          npm audit --json > npm-audit.json || true
+          node -e 'const a=require("./npm-audit.json"); const v=a.metadata?.vulnerabilities ?? {}; console.log("Resumo npm audit:", JSON.stringify(v)); for (const [name,item] of Object.entries(a.vulnerabilities ?? {})) console.log(JSON.stringify({package:name,severity:item.severity,range:item.range,fixAvailable:item.fixAvailable,via:item.via.map(x=>typeof x==="string"?x:{name:x.name,title:x.title,url:x.url})}));'
       - name: Verificar TypeScript
         run: npm run typecheck
       - name: Executar testes unitários
