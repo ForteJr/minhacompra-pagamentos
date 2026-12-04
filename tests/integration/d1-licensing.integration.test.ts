@@ -9,8 +9,8 @@ import {
 const db = env.DB;
 
 beforeAll(async () => {
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS licenses (
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS licenses (
       uid TEXT NOT NULL UNIQUE,
       device_id TEXT NOT NULL UNIQUE,
       plan TEXT NOT NULL CHECK (plan IN ('annual', 'lifetime')),
@@ -19,15 +19,15 @@ beforeAll(async () => {
       expires_at TEXT,
       last_order_id TEXT NOT NULL UNIQUE,
       updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS trials (
+    )`,
+    `CREATE TABLE IF NOT EXISTS trials (
       device_id TEXT PRIMARY KEY,
       uid TEXT NOT NULL,
       started_at TEXT NOT NULL,
       expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS activation_events (
+    )`,
+    `CREATE TABLE IF NOT EXISTS activation_events (
       order_id TEXT PRIMARY KEY,
       payment_id TEXT NOT NULL UNIQUE,
       uid TEXT NOT NULL,
@@ -36,12 +36,15 @@ beforeAll(async () => {
       outcome TEXT NOT NULL CHECK (outcome IN ('activated', 'device_conflict')),
       claim_token TEXT NOT NULL,
       processed_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_activation_events_device ON activation_events(device_id);
-    CREATE INDEX IF NOT EXISTS idx_trials_uid ON trials(uid);
-  `);
-});
+    )`,
+    "CREATE INDEX IF NOT EXISTS idx_activation_events_device ON activation_events(device_id)",
+    "CREATE INDEX IF NOT EXISTS idx_trials_uid ON trials(uid)"
+  ];
 
+  for (const statement of statements) {
+    await db.prepare(statement).run();
+  }
+});
 beforeEach(async () => {
   await db.batch([
     db.prepare("DELETE FROM activation_events"),
