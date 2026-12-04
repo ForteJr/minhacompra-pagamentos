@@ -1,6 +1,7 @@
 name: Verificar Worker
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
