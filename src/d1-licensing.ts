@@ -76,8 +76,16 @@ export async function activateApprovedOrderD1(
   }
 
   const currentLicense = await db.prepare(
-    "SELECT uid, device_id, last_order_id FROM licenses WHERE device_id = ?"
-  ).bind(order.deviceId).first<{ uid: string; device_id: string; last_order_id: string }>();
+    "SELECT uid, device_id, last_order_id FROM licenses WHERE device_id = ? OR uid = ?"
+  ).bind(order.deviceId, order.uid).first<{ uid: string; device_id: string; last_order_id: string }>();
+
+  // A conta e o aparelho são vínculos exclusivos; conflito deve ser um resultado
+  // de negócio previsível, não uma falha SQL/HTTP 500.
+  if (currentLicense &&
+      (currentLicense.uid !== order.uid || currentLicense.device_id !== order.deviceId)) {
+    return "device_conflict";
+  }
+
   if (currentLicense?.uid === order.uid && currentLicense.device_id === order.deviceId &&
       currentLicense.last_order_id === order.orderId) {
     // Reconstrói o marcador de idempotência quando a licença veio do KV legado.
@@ -155,6 +163,17 @@ export async function activateApprovedOrderD1(
       "SELECT order_id FROM activation_events WHERE payment_id = ?"
     ).bind(order.paymentId).first<{ order_id: string }>();
     if (paymentOwner && paymentOwner.order_id !== order.orderId) {
+      return "device_conflict";
+    }
+
+    // Também cobre corrida entre pedidos diferentes da mesma conta em aparelhos
+    // distintos: a restrição UNIQUE(uid) pode rejeitar o segundo batch.
+    const conflictingLicense = await db.prepare(
+      "SELECT uid, device_id FROM licenses WHERE uid = ? OR device_id = ?"
+    ).bind(order.uid, order.deviceId)
+      .first<{ uid: string; device_id: string }>();
+    if (conflictingLicense &&
+        (conflictingLicense.uid !== order.uid || conflictingLicense.device_id !== order.deviceId)) {
       return "device_conflict";
     }
 
