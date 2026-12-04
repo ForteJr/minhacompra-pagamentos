@@ -192,6 +192,99 @@ describe("licenciamento com D1 local real", () => {
     );
   });
 
+  it("ativa dois pedidos anuais simultâneos da mesma conta sem perder renovação", async () => {
+    const first = {
+      orderId: "order-race-a",
+      paymentId: "payment-race-a",
+      uid: "uid-race",
+      deviceId: "device-race",
+      plan: "annual" as const
+    };
+    const second = {
+      ...first,
+      orderId: "order-race-b",
+      paymentId: "payment-race-b"
+    };
+
+    const results = await Promise.all([
+      activateApprovedOrderD1(db, first),
+      activateApprovedOrderD1(db, second)
+    ]);
+    expect(results).toEqual(["activated", "activated"]);
+
+    const license = await db.prepare(
+      "SELECT expires_at FROM licenses WHERE device_id = ?"
+    ).bind(first.deviceId).first<{ expires_at: string }>();
+    expect(new Date(license!.expires_at).getTime()).toBeGreaterThanOrEqual(
+      Date.now() + 729 * 86400000
+    );
+
+    const outcomes = await db.prepare(
+      "SELECT COUNT(*) AS total FROM activation_events WHERE device_id = ? AND outcome = 'activated'"
+    ).bind(first.deviceId).first<{ total: number }>();
+    expect(outcomes?.total).toBe(2);
+  });
+
+  it("permite somente uma conta quando dois pagamentos concorrem pelo mesmo aparelho", async () => {
+    const first = {
+      orderId: "order-account-race-a",
+      paymentId: "payment-account-race-a",
+      uid: "uid-account-a",
+      deviceId: "device-account-race",
+      plan: "annual" as const
+    };
+    const second = {
+      ...first,
+      orderId: "order-account-race-b",
+      paymentId: "payment-account-race-b",
+      uid: "uid-account-b"
+    };
+
+    const results = await Promise.all([
+      activateApprovedOrderD1(db, first),
+      activateApprovedOrderD1(db, second)
+    ]);
+    expect(results.filter(result => result === "activated")).toHaveLength(1);
+    expect(results.filter(result => result === "device_conflict")).toHaveLength(1);
+
+    const licenses = await db.prepare(
+      "SELECT COUNT(*) AS total FROM licenses WHERE device_id = ?"
+    ).bind(first.deviceId).first<{ total: number }>();
+    expect(licenses?.total).toBe(1);
+  });
+
+  it("não permite que o mesmo pagamento seja reivindicado por pedidos simultâneos", async () => {
+    const first = {
+      orderId: "order-payment-race-a",
+      paymentId: "payment-payment-race",
+      uid: "uid-payment-a",
+      deviceId: "device-payment-a",
+      plan: "annual" as const
+    };
+    const second = {
+      ...first,
+      orderId: "order-payment-race-b",
+      uid: "uid-payment-b",
+      deviceId: "device-payment-b"
+    };
+
+    const results = await Promise.all([
+      activateApprovedOrderD1(db, first),
+      activateApprovedOrderD1(db, second)
+    ]);
+    expect(results.filter(result => result === "activated")).toHaveLength(1);
+    expect(results.filter(result => result === "device_conflict")).toHaveLength(1);
+
+    const events = await db.prepare(
+      "SELECT COUNT(*) AS total FROM activation_events WHERE payment_id = ?"
+    ).bind(first.paymentId).first<{ total: number }>();
+    const licenses = await db.prepare(
+      "SELECT COUNT(*) AS total FROM licenses"
+    ).first<{ total: number }>();
+    expect(events?.total).toBe(1);
+    expect(licenses?.total).toBe(1);
+  });
+
   it("webhooks simultâneos do mesmo pedido ativam uma única vez", async () => {
     const order = {
       orderId: "order-concurrent",
