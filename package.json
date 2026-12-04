@@ -6,12 +6,17 @@
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "test:integration": "vitest run --config vitest.config.ts"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "*",
+    "@cloudflare/workers-types": "5.20261201.1",
     "typescript": "^5.9.3",
-    "wrangler": "^4.50.0"
+    "wrangler": "^4.50.0",
+    "tsx": "^4.20.6",
+    "vitest": "^4.1.0",
+    "@cloudflare/vitest-plugin": "^1.10.2"
   },
   "dependencies": {
     "jose": "^6.1.0"

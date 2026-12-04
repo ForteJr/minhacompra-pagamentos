@@ -1,23 +1,47 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { isAllowedOrigin, paymentMatchesOrder } from "./security";
+import { activateApprovedOrderD1, getLicenseD1, registerTrialD1 } from "./d1-licensing";
 
 interface Env {
   ORDERS: KVNamespace;
+  DB?: D1Database;
   MP_ACCESS_TOKEN: string;
   MP_WEBHOOK_SECRET: string;
   LICENSE_ANNUAL_PRICE_CENTS: string;
   LICENSE_LIFETIME_PRICE_CENTS: string;
   FIREBASE_PROJECT_ID: string;
+  CORS_ALLOWED_ORIGINS?: string;
 }
 
 type OrderRecord = {
   orderId: string;
   uid: string;
   plan: "annual" | "lifetime";
+  deviceId: string;
   paymentId?: string;
   status: "pending" | "approved" | "rejected" | "cancelled";
+  activationStatus?: "waiting_payment" | "activated" | "device_conflict";
   amountCents: number;
   createdAt: string;
   updatedAt: string;
+};
+
+type LicenseRecord = {
+  uid: string;
+  deviceId: string;
+  plan: "annual" | "lifetime";
+  status: "active";
+  activatedAt: string;
+  expiresAt: string | null;
+  lastOrderId: string;
+};
+
+type TrialRecord = {
+  uid: string;
+  deviceId: string;
+  startedAt: string;
+  expiresAt: string;
+  createdAt: string;
 };
 
 const firebaseKeys = createRemoteJWKSet(
@@ -34,7 +58,7 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
-function corsHeaders(request: Request): Headers {
+function corsHeaders(request: Request, env: Env): Headers {
   const origin = request.headers.get("Origin");
   const headers = new Headers({
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -42,8 +66,9 @@ function corsHeaders(request: Request): Headers {
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   });
-  // App Android nativo não depende de CORS. Para chamadas web, refletimos a origem.
-  if (origin) headers.set("Access-Control-Allow-Origin", origin);
+  if (origin && isAllowedOrigin(origin, env.CORS_ALLOWED_ORIGINS)) {
+    headers.set("Access-Control-Allow-Origin", origin);
+  }
   return headers;
 }
 
@@ -64,10 +89,14 @@ async function authenticatedUid(request: Request, env: Env): Promise<string | nu
   }
 }
 
+function validDeviceId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{8,128}$/.test(value);
+}
+
 async function createPix(request: Request, env: Env, uid: string): Promise<Response> {
-  let body: { email?: string; plan?: string };
+  let body: { email?: string; plan?: string; deviceId?: string };
   try {
-    body = await request.json() as { email?: string; plan?: string };
+    body = await request.json() as { email?: string; plan?: string; deviceId?: string };
   } catch {
     return json({ error: "JSON inválido." }, 400);
   }
@@ -76,6 +105,23 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
     return json({ error: "Selecione um plano válido: annual ou lifetime." }, 400);
   }
   const plan = body.plan;
+  const deviceId = body.deviceId;
+  if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
+
+  if (!env.DB) return json({ error: "Banco de licenças indisponível; operação temporariamente bloqueada." }, 503);
+  const accountLicense = await env.DB.prepare("SELECT uid, device_id, plan FROM licenses WHERE uid = ?")
+    .bind(uid).first<{ uid: string; device_id: string; plan: "annual" | "lifetime" }>();
+  if (accountLicense && accountLicense.device_id !== deviceId) {
+    return json({ error: "Esta conta já possui uma licença vinculada a outro aparelho." }, 409);
+  }
+  const deviceLicense = await env.DB.prepare("SELECT uid, device_id, plan FROM licenses WHERE device_id = ?")
+    .bind(deviceId).first<{ uid: string; device_id: string; plan: "annual" | "lifetime" }>();
+  if (deviceLicense && deviceLicense.uid !== uid) {
+    return json({ error: "Este aparelho já está vinculado a outra conta." }, 409);
+  }
+  if (deviceLicense?.plan === "lifetime" && plan === "annual") {
+    return json({ error: "Este aparelho já possui uma licença permanente ativa." }, 409);
+  }
 
   const email = typeof body.email === "string" ? body.email.trim() : "";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -131,8 +177,10 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
     orderId,
     uid,
     plan,
+    deviceId,
     paymentId: String(payment.id),
     status: "pending",
+    activationStatus: "waiting_payment",
     amountCents: priceCents,
     createdAt: now,
     updatedAt: now
@@ -144,6 +192,7 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
     orderId,
     paymentId: String(payment.id),
     status: "pending",
+    activationStatus: "waiting_payment",
     plan,
     amount,
     qrCode: pix?.qr_code || null,
@@ -179,11 +228,24 @@ async function verifyWebhookSignature(request: Request, env: Env, paymentId: str
   return diff === 0;
 }
 
+
 async function handleWebhook(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const body = await request.json().catch(() => ({})) as { data?: { id?: string | number }; type?: string };
-  const paymentId = String(body.data?.id || url.searchParams.get("data.id") || "");
-  if (!paymentId) return json({ received: true });
+  const queryType = url.searchParams.get("type");
+  const queryPaymentId = url.searchParams.get("data.id") || "";
+  // Para o tópico Pagamentos, o Mercado Pago documenta data.id na query string
+  // como o identificador usado no manifesto da assinatura.
+  if (queryType !== "payment" || !queryPaymentId) {
+    return json({ error: "Notificação de pagamento inválida ou incompleta." }, 400);
+  }
+  const paymentId = queryPaymentId.toLowerCase();
+  if (body.type && body.type !== "payment") {
+    return json({ error: "Tipo de notificação não permitido." }, 400);
+  }
+  if (body.data?.id !== undefined && String(body.data.id).toLowerCase() !== paymentId) {
+    return json({ error: "Identificador do pagamento divergente." }, 400);
+  }
 
   if (!await verifyWebhookSignature(request, env, paymentId)) {
     return json({ error: "Assinatura do webhook inválida." }, 401);
@@ -206,17 +268,31 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
 
   const key = `order:${orderId}`;
   const raw = await env.ORDERS.get(key);
-  if (!raw) return json({ received: true });
+  if (!raw) {
+    // O pedido pode ainda não ter sido gravado quando o webhook chega.
+    // Responder com erro temporário solicita nova tentativa do provedor.
+    return json({ error: "Pedido ainda não disponível; tente novamente." }, 503);
+  }
   const order = JSON.parse(raw) as OrderRecord;
 
-  // Só marca como aprovado após consulta direta à API e conferência de valor/moeda/ID.
-  if (
-    String(payment.id) === order.paymentId &&
-    payment.status === "approved" &&
-    payment.currency_id === "BRL" &&
-    Math.round((payment.transaction_amount || 0) * 100) === order.amountCents
-  ) {
+  // Nenhum status altera o pedido sem confirmar ID, referência, moeda e valor.
+  if (!paymentMatchesOrder(payment, order, paymentId)) {
+    return json({ error: "Pagamento não corresponde ao pedido." }, 409);
+  }
+
+  // Um webhook atrasado nunca rebaixa uma licença já aprovada.
+  // Se o pagamento foi aprovado, mas a ativação não concluiu, permitir retry.
+  if (order.status === "approved" && order.activationStatus === "activated") {
+    return json({ received: true });
+  }
+
+  if (payment.status === "approved") {
+    if (!env.DB) return json({ error: "Banco de licenças indisponível; ativação será repetida." }, 503);
     order.status = "approved";
+    const activation = await activateApprovedOrderD1(env.DB, {
+      orderId: order.orderId, paymentId, uid: order.uid, deviceId: order.deviceId, plan: order.plan
+    });
+    order.activationStatus = activation;
     order.updatedAt = new Date().toISOString();
     await env.ORDERS.put(key, JSON.stringify(order));
   } else if (payment.status === "rejected" || payment.status === "cancelled") {
@@ -225,14 +301,68 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     await env.ORDERS.put(key, JSON.stringify(order));
   }
 
-  // A aprovação do pagamento ainda NÃO ativa a licença nem libera o aplicativo.
+  // A licença é registrada após confirmação do pagamento; a liberação efetiva depende do app validar este registro.
   return json({ received: true });
+}
+
+
+async function getOrder(env: Env, uid: string, orderId: string): Promise<Response> {
+  const raw = await env.ORDERS.get(`order:${orderId}`);
+  if (!raw) return json({ error: "Pedido não encontrado." }, 404);
+  const order = JSON.parse(raw) as OrderRecord;
+  if (order.uid !== uid) return json({ error: "Acesso negado." }, 403);
+  return json({
+    orderId: order.orderId,
+    status: order.status,
+    activationStatus: order.activationStatus || "waiting_payment",
+    plan: order.plan,
+    amountCents: order.amountCents,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt
+  });
+}
+
+async function registerTrial(request: Request, env: Env, uid: string): Promise<Response> {
+  let body: { deviceId?: string; startedAt?: string };
+  try {
+    body = await request.json() as { deviceId?: string; startedAt?: string };
+  } catch {
+    return json({ error: "JSON inválido." }, 400);
+  }
+  const deviceId = body.deviceId;
+  if (!validDeviceId(deviceId)) {
+    return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
+  }
+
+  if (!env.DB) return json({ error: "Banco de licenças indisponível; teste gratuito temporariamente bloqueado." }, 503);
+  const trial = await registerTrialD1(env.DB, { uid, deviceId, startedAt: body.startedAt });
+  if (trial.conflict) {
+    return json({ error: "Este aparelho já iniciou o teste gratuito em outra conta." }, 409);
+  }
+  return json({
+    allowed: trial.allowed, status: trial.status, startedAt: trial.startedAt,
+    expiresAt: trial.expiresAt, daysRemaining: trial.daysRemaining
+  });
+}
+
+async function getLicense(request: Request, env: Env, uid: string): Promise<Response> {
+  const deviceId = new URL(request.url).searchParams.get("deviceId");
+  if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
+  if (!env.DB) return json({ error: "Banco de licenças indisponível; validação temporariamente bloqueada." }, 503);
+  const license = await getLicenseD1(env.DB, uid, deviceId);
+  return json(license);
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const cors = corsHeaders(request);
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    const cors = corsHeaders(request, env);
+    if (request.method === "OPTIONS") {
+      const origin = request.headers.get("Origin");
+      if (origin && !isAllowedOrigin(origin, env.CORS_ALLOWED_ORIGINS)) {
+        return new Response(null, { status: 403, headers: cors });
+      }
+      return new Response(null, { status: 204, headers: cors });
+    }
 
     const url = new URL(request.url);
     let response: Response;
@@ -245,6 +375,16 @@ export default {
       const uid = await authenticatedUid(request, env);
       if (!uid) response = json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
       else response = await createPix(request, env, uid);
+    } else if (url.pathname.startsWith("/api/orders/") && request.method === "GET") {
+      const uid = await authenticatedUid(request, env);
+      const orderId = decodeURIComponent(url.pathname.slice("/api/orders/".length));
+      response = uid ? await getOrder(env, uid, orderId) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
+    } else if (url.pathname === "/api/license" && request.method === "GET") {
+      const uid = await authenticatedUid(request, env);
+      response = uid ? await getLicense(request, env, uid) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
+    } else if (url.pathname === "/api/trial" && request.method === "POST") {
+      const uid = await authenticatedUid(request, env);
+      response = uid ? await registerTrial(request, env, uid) : json({ error: "Autenticação Firebase inválida ou ausente." }, 401);
     } else {
       response = json({ error: "Rota não encontrada." }, 404);
     }
