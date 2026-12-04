@@ -201,3 +201,26 @@ test("falha de leitura do D1 é propagada e não vira licença ativa", async () 
     /D1 indisponível/
   );
 });
+
+
+test("trial iniciado há mais de 30 dias é recusado", async () => {
+  const db = new FakeD1();
+  const startedAt = new Date(Date.now() - 31 * 86400000).toISOString();
+  const result = await registerTrialD1(db as unknown as D1Database, {
+    uid: "user-A", deviceId: "device-expired", startedAt
+  });
+  assert.equal(result.allowed, false);
+  assert.equal(result.status, "expired");
+  assert.equal(result.daysRemaining, 0);
+});
+
+test("ativação rejeita pedido sem identificador de pagamento", async () => {
+  const db = new FakeD1();
+  await assert.rejects(
+    activateApprovedOrderD1(db as unknown as D1Database, {
+      orderId: "order-no-payment", uid: "user-A", deviceId: "device-A", plan: "annual"
+    }),
+    /Pedido sem identificador de pagamento/
+  );
+  assert.equal(db.events.size, 0);
+});
