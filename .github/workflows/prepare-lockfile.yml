@@ -23,6 +23,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Atualizar npm para versão usada na auditoria
+        run: npm install --global npm@11.21.3
       - name: Gerar package-lock sem executar scripts
         run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
       - name: Validar formato do lockfile
