@@ -65,7 +65,6 @@ export async function migrateLegacyKvToD1(
   const seenUids = new Map<string, string>();
   const seenDevices = new Map<string, string>();
   const licenseKeys = new Set<string>();
-  const uidIndexKeys = new Set<string>();
 
   let cursor: string | undefined;
   do {
@@ -149,7 +148,6 @@ export async function migrateLegacyKvToD1(
     const page = await kv.list({ prefix: "license:uid:", cursor, limit: 1000 });
     for (const item of page.keys) {
       report.scannedLicenseIndexes++;
-      uidIndexKeys.add(item.name);
       const raw = await kv.get(item.name);
       if (!raw) {
         report.conflicts.push({ key: item.name, reason: "Índice por conta desapareceu durante a leitura." });
