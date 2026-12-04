@@ -285,6 +285,55 @@ describe("licenciamento com D1 local real", () => {
     expect(licenses?.total).toBe(1);
   });
 
+  it("recusa vincular a mesma conta a um segundo aparelho", async () => {
+    const first = {
+      orderId: "order-same-account-first",
+      paymentId: "payment-same-account-first",
+      uid: "uid-same-account",
+      deviceId: "device-first",
+      plan: "annual" as const
+    };
+    const second = {
+      ...first,
+      orderId: "order-same-account-second",
+      paymentId: "payment-same-account-second",
+      deviceId: "device-second"
+    };
+
+    expect(await activateApprovedOrderD1(db, first)).toBe("activated");
+    expect(await activateApprovedOrderD1(db, second)).toBe("device_conflict");
+    expect((await getLicenseD1(db, first.uid, first.deviceId)).active).toBe(true);
+    expect((await getLicenseD1(db, first.uid, second.deviceId)).active).toBe(false);
+  });
+
+  it("resolve concorrência da mesma conta em dois aparelhos sem erro operacional", async () => {
+    const first = {
+      orderId: "order-same-account-race-a",
+      paymentId: "payment-same-account-race-a",
+      uid: "uid-same-account-race",
+      deviceId: "device-same-account-a",
+      plan: "annual" as const
+    };
+    const second = {
+      ...first,
+      orderId: "order-same-account-race-b",
+      paymentId: "payment-same-account-race-b",
+      deviceId: "device-same-account-b"
+    };
+
+    const results = await Promise.all([
+      activateApprovedOrderD1(db, first),
+      activateApprovedOrderD1(db, second)
+    ]);
+    expect(results.filter(result => result === "activated")).toHaveLength(1);
+    expect(results.filter(result => result === "device_conflict")).toHaveLength(1);
+
+    const licenses = await db.prepare(
+      "SELECT COUNT(*) AS total FROM licenses WHERE uid = ?"
+    ).bind(first.uid).first<{ total: number }>();
+    expect(licenses?.total).toBe(1);
+  });
+
   it("webhooks simultâneos do mesmo pedido ativam uma única vez", async () => {
     const order = {
       orderId: "order-concurrent",
