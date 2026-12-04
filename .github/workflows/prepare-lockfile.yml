@@ -1,4 +1,5 @@
 name: Preparar lockfile de dependências
+# Geração controlada para revisão; não publica nem altera dependências.
 
 on:
   push:
