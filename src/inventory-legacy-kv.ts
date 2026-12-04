@@ -45,6 +45,7 @@ export async function inventoryLegacyKv(kv: KVReader): Promise<LegacyKvInventory
         key.startsWith("license:device:") ? "license-device" :
         key.startsWith("license:uid:") ? "license-uid" :
         key.startsWith("trial:device:") ? "trial-device" : "unknown";
+      if (category === "order") result.orders.total++;
 
       if (category === "unknown") {
         result.unknownKeys++;
@@ -67,7 +68,6 @@ export async function inventoryLegacyKv(kv: KVReader): Promise<LegacyKvInventory
       }
 
       if (category === "order") {
-        result.orders.total++;
         const status = typeof value.status === "string" ? value.status : "missing";
         const plan = typeof value.plan === "string" ? value.plan : "missing";
         result.orders.byStatus[status] = (result.orders.byStatus[status] ?? 0) + 1;
