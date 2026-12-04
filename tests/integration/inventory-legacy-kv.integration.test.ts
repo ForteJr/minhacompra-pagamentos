@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { inventoryLegacyKv } from "../src/inventory-legacy-kv";
+import { inventoryLegacyKv } from "../../src/inventory-legacy-kv";
 
 function fakeKv(entries: Record<string, string>) {
   const values = new Map(Object.entries(entries));
