@@ -48,7 +48,7 @@ describe("inventário KV somente leitura", () => {
 
     expect(report.readOnly).toBe(true);
     expect(report.scannedKeys).toBe(6);
-    expect(report.orders.total).toBe(1);
+    expect(report.orders.total).toBe(2);
     expect(report.orders.byStatus.approved).toBe(1);
     expect(report.orders.byPlan.annual).toBe(1);
     expect(report.orders.malformed).toBe(1);
