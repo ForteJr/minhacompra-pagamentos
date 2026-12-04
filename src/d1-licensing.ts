@@ -127,14 +127,28 @@ export async function activateApprovedOrderD1(
       ).bind(
         order.uid, order.deviceId, order.plan, now, order.plan, now,
         order.orderId, now, order.orderId, claimToken
-      )
+      ),
+      db.prepare(
+        `UPDATE activation_events
+         SET outcome = 'activated'
+         WHERE order_id = ? AND claim_token = ?
+           AND EXISTS (
+             SELECT 1 FROM licenses
+             WHERE uid = ? AND device_id = ? AND last_order_id = ?
+           )`
+      ).bind(order.orderId, claimToken, order.uid, order.deviceId, order.orderId)
     ]);
   } catch (error) {
     // Repetição do mesmo pedido: devolve o resultado já registrado.
     const priorEvent = await db.prepare(
-      "SELECT outcome FROM activation_events WHERE order_id = ?"
-    ).bind(order.orderId).first<{ outcome: "activated" | "device_conflict" }>();
-    if (priorEvent) return priorEvent.outcome;
+      "SELECT payment_id, uid, device_id, plan, outcome FROM activation_events WHERE order_id = ?"
+    ).bind(order.orderId).first<{ payment_id: string; uid: string; device_id: string; plan: "annual" | "lifetime"; outcome: "activated" | "device_conflict" }>();
+    if (priorEvent) {
+      const sameOrder = priorEvent.payment_id === order.paymentId &&
+        priorEvent.uid === order.uid && priorEvent.device_id === order.deviceId &&
+        priorEvent.plan === order.plan;
+      return sameOrder ? priorEvent.outcome : "device_conflict";
+    }
 
     // Um payment_id não pode ser reutilizado por outro pedido.
     const paymentOwner = await db.prepare(
@@ -149,22 +163,14 @@ export async function activateApprovedOrderD1(
   }
 
   const event = await db.prepare(
-    "SELECT outcome FROM activation_events WHERE order_id = ?"
-  ).bind(order.orderId).first<{ outcome: "activated" | "device_conflict" }>();
+    "SELECT payment_id, uid, device_id, plan, outcome FROM activation_events WHERE order_id = ?"
+  ).bind(order.orderId).first<{ payment_id: string; uid: string; device_id: string; plan: "annual" | "lifetime"; outcome: "activated" | "device_conflict" }>();
 
-  if (event?.outcome === "activated") return "activated";
-
-  const matchingLicense = await db.prepare(
-    "SELECT 1 AS ok FROM licenses WHERE uid = ? AND device_id = ? AND last_order_id = ?"
-  ).bind(order.uid, order.deviceId, order.orderId).first<{ ok: number }>();
-
-  if (matchingLicense) {
-    await db.prepare(
-      "UPDATE activation_events SET outcome = 'activated' WHERE order_id = ?"
-    ).bind(order.orderId).run();
-    return "activated";
+  if (!event || event.payment_id !== order.paymentId || event.uid !== order.uid ||
+      event.device_id !== order.deviceId || event.plan !== order.plan) {
+    return "device_conflict";
   }
-  return "device_conflict";
+  return event.outcome;
 }
 
 export async function getLicenseD1(
