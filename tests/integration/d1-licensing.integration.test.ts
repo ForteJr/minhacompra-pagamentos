@@ -1,0 +1,126 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { env } from "cloudflare:test";
+import {
+  activateApprovedOrderD1,
+  getLicenseD1,
+  registerTrialD1
+} from "../../src/d1-licensing";
+
+const db = env.DB;
+
+beforeEach(async () => {
+  await db.batch([
+    db.prepare("DELETE FROM activation_events"),
+    db.prepare("DELETE FROM licenses"),
+    db.prepare("DELETE FROM trials")
+  ]);
+});
+
+describe("licenciamento com D1 local real", () => {
+  it("cria trial uma única vez e impede transferir para outra conta", async () => {
+    const first = await registerTrialD1(db, { uid: "uid-a", deviceId: "device-a" });
+    const repeated = await registerTrialD1(db, { uid: "uid-a", deviceId: "device-a" });
+    const otherAccount = await registerTrialD1(db, { uid: "uid-b", deviceId: "device-a" });
+
+    expect(first.allowed).toBe(true);
+    expect(repeated.startedAt).toBe(first.startedAt);
+    expect(repeated.expiresAt).toBe(first.expiresAt);
+    expect(otherAccount.allowed).toBe(false);
+    expect(otherAccount.conflict).toBe(true);
+  });
+
+  it("recusa trial expirado", async () => {
+    const startedAt = new Date(Date.now() - 31 * 86400000).toISOString();
+    const result = await registerTrialD1(db, {
+      uid: "uid-expired",
+      deviceId: "device-expired",
+      startedAt
+    });
+
+    expect(result.allowed).toBe(false);
+    expect(result.status).toBe("expired");
+    expect(result.daysRemaining).toBe(0);
+  });
+
+  it("ativa licença anual, consulta e não renova duas vezes o mesmo pedido", async () => {
+    const order = {
+      orderId: "order-annual",
+      paymentId: "payment-annual",
+      uid: "uid-annual",
+      deviceId: "device-annual",
+      plan: "annual" as const
+    };
+
+    expect(await activateApprovedOrderD1(db, order)).toBe("activated");
+    const firstLicense = await getLicenseD1(db, order.uid, order.deviceId);
+    expect(firstLicense.active).toBe(true);
+    expect(firstLicense.plan).toBe("annual");
+
+    expect(await activateApprovedOrderD1(db, order)).toBe("activated");
+    const rows = await db.prepare(
+      "SELECT COUNT(*) AS total FROM activation_events WHERE order_id = ?"
+    ).bind(order.orderId).first<{ total: number }>();
+    expect(rows?.total).toBe(1);
+  });
+
+  it("ativa licença permanente sem data de expiração", async () => {
+    const order = {
+      orderId: "order-lifetime",
+      paymentId: "payment-lifetime",
+      uid: "uid-lifetime",
+      deviceId: "device-lifetime",
+      plan: "lifetime" as const
+    };
+
+    expect(await activateApprovedOrderD1(db, order)).toBe("activated");
+    const license = await getLicenseD1(db, order.uid, order.deviceId);
+    expect(license.active).toBe(true);
+    expect(license.plan).toBe("lifetime");
+    expect(license.expiresAt).toBeNull();
+  });
+
+  it("não permite reutilizar pagamento em outro pedido", async () => {
+    const first = {
+      orderId: "order-original",
+      paymentId: "payment-reused",
+      uid: "uid-a",
+      deviceId: "device-a",
+      plan: "annual" as const
+    };
+    const second = {
+      ...first,
+      orderId: "order-fraud",
+      deviceId: "device-b"
+    };
+
+    expect(await activateApprovedOrderD1(db, first)).toBe("activated");
+    expect(await activateApprovedOrderD1(db, second)).toBe("device_conflict");
+    const count = await db.prepare(
+      "SELECT COUNT(*) AS total FROM licenses WHERE device_id = ?"
+    ).bind("device-b").first<{ total: number }>();
+    expect(count?.total).toBe(0);
+  });
+
+  it("não permite vincular um mesmo aparelho a outra conta", async () => {
+    const first = {
+      orderId: "order-device-a",
+      paymentId: "payment-device-a",
+      uid: "uid-a",
+      deviceId: "device-shared",
+      plan: "annual" as const
+    };
+    const second = {
+      orderId: "order-device-b",
+      paymentId: "payment-device-b",
+      uid: "uid-b",
+      deviceId: "device-shared",
+      plan: "annual" as const
+    };
+
+    expect(await activateApprovedOrderD1(db, first)).toBe("activated");
+    expect(await activateApprovedOrderD1(db, second)).toBe("device_conflict");
+    const license = await getLicenseD1(db, "uid-a", "device-shared");
+    expect(license.active).toBe(true);
+    expect((await getLicenseD1(db, "uid-b", "device-shared")).active).toBe(false);
+  });
+});
