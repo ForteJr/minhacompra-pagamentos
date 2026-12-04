@@ -1,8 +1,10 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { isAllowedOrigin, paymentMatchesOrder } from "./security";
+import { activateApprovedOrderD1, getLicenseD1, registerTrialD1 } from "./d1-licensing";
 
 interface Env {
   ORDERS: KVNamespace;
+  DB?: D1Database;
   MP_ACCESS_TOKEN: string;
   MP_WEBHOOK_SECRET: string;
   LICENSE_ANNUAL_PRICE_CENTS: string;
@@ -106,22 +108,19 @@ async function createPix(request: Request, env: Env, uid: string): Promise<Respo
   const deviceId = body.deviceId;
   if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
 
-  const existingLicenseRaw = await env.ORDERS.get(`license:uid:${uid}`);
-  if (existingLicenseRaw) {
-    const existingLicense = JSON.parse(existingLicenseRaw) as LicenseRecord;
-    if (existingLicense.deviceId !== deviceId) {
-      return json({ error: "Esta conta já possui uma licença vinculada a outro aparelho." }, 409);
-    }
+  if (!env.DB) return json({ error: "Banco de licenças indisponível; operação temporariamente bloqueada." }, 503);
+  const accountLicense = await env.DB.prepare("SELECT uid, device_id, plan FROM licenses WHERE uid = ?")
+    .bind(uid).first<{ uid: string; device_id: string; plan: "annual" | "lifetime" }>();
+  if (accountLicense && accountLicense.device_id !== deviceId) {
+    return json({ error: "Esta conta já possui uma licença vinculada a outro aparelho." }, 409);
   }
-  const deviceLicenseRaw = await env.ORDERS.get(`license:device:${deviceId}`);
-  if (deviceLicenseRaw) {
-    const deviceLicense = JSON.parse(deviceLicenseRaw) as LicenseRecord;
-    if (deviceLicense.uid !== uid) {
-      return json({ error: "Este aparelho já está vinculado a outra conta." }, 409);
-    }
-    if (deviceLicense.plan === "lifetime" && plan === "annual") {
-      return json({ error: "Este aparelho já possui uma licença permanente ativa." }, 409);
-    }
+  const deviceLicense = await env.DB.prepare("SELECT uid, device_id, plan FROM licenses WHERE device_id = ?")
+    .bind(deviceId).first<{ uid: string; device_id: string; plan: "annual" | "lifetime" }>();
+  if (deviceLicense && deviceLicense.uid !== uid) {
+    return json({ error: "Este aparelho já está vinculado a outra conta." }, 409);
+  }
+  if (deviceLicense?.plan === "lifetime" && plan === "annual") {
+    return json({ error: "Este aparelho já possui uma licença permanente ativa." }, 409);
   }
 
   const email = typeof body.email === "string" ? body.email.trim() : "";
@@ -339,11 +338,20 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
   }
 
   // Um webhook atrasado nunca rebaixa uma licença já aprovada.
-  if (order.status === "approved") return json({ received: true });
+  // Se o pagamento foi aprovado, mas a ativação não concluiu, permitir retry.
+  if (order.status === "approved" && order.activationStatus === "activated") {
+    return json({ received: true });
+  }
 
   if (payment.status === "approved") {
+    if (!env.DB) return json({ error: "Banco de licenças indisponível; ativação será repetida." }, 503);
     order.status = "approved";
-    await activateApprovedOrder(env, order);
+    const activation = await activateApprovedOrderD1(env.DB, {
+      orderId: order.orderId, paymentId, uid: order.uid, deviceId: order.deviceId, plan: order.plan
+    });
+    order.activationStatus = activation;
+    order.updatedAt = new Date().toISOString();
+    await env.ORDERS.put(key, JSON.stringify(order));
   } else if (payment.status === "rejected" || payment.status === "cancelled") {
     order.status = payment.status;
     order.updatedAt = new Date().toISOString();
@@ -383,65 +391,23 @@ async function registerTrial(request: Request, env: Env, uid: string): Promise<R
     return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
   }
 
-  const key = `trial:device:${deviceId}`;
-  const existingRaw = await env.ORDERS.get(key);
-  let trial: TrialRecord;
-
-  if (existingRaw) {
-    trial = JSON.parse(existingRaw) as TrialRecord;
-    // Registros antigos sem UID são vinculados à primeira conta autenticada que os validar.
-    if (!trial.uid) {
-      trial.uid = uid;
-      await env.ORDERS.put(key, JSON.stringify(trial));
-    } else if (trial.uid !== uid) {
-      return json({ error: "Este aparelho já iniciou o teste gratuito em outra conta." }, 409);
-    }
-  } else {
-    const now = new Date();
-    let startedAt = now;
-    if (body.startedAt) {
-      const supplied = new Date(body.startedAt);
-      if (!Number.isNaN(supplied.getTime()) && supplied.getTime() <= now.getTime() + 5 * 60 * 1000) {
-        startedAt = supplied;
-      }
-    }
-    const expiresAt = new Date(startedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
-    trial = {
-      uid,
-      deviceId,
-      startedAt: startedAt.toISOString(),
-      expiresAt: expiresAt.toISOString(),
-      createdAt: now.toISOString()
-    };
-    await env.ORDERS.put(key, JSON.stringify(trial));
+  if (!env.DB) return json({ error: "Banco de licenças indisponível; teste gratuito temporariamente bloqueado." }, 503);
+  const trial = await registerTrialD1(env.DB, { uid, deviceId, startedAt: body.startedAt });
+  if (trial.conflict) {
+    return json({ error: "Este aparelho já iniciou o teste gratuito em outra conta." }, 409);
   }
-
-  const expired = new Date(trial.expiresAt).getTime() <= Date.now();
   return json({
-    allowed: !expired,
-    status: expired ? "expired" : "trial",
-    startedAt: trial.startedAt,
-    expiresAt: trial.expiresAt,
-    daysRemaining: Math.max(0, Math.ceil((new Date(trial.expiresAt).getTime() - Date.now()) / 86400000))
+    allowed: trial.allowed, status: trial.status, startedAt: trial.startedAt,
+    expiresAt: trial.expiresAt, daysRemaining: trial.daysRemaining
   });
 }
 
 async function getLicense(request: Request, env: Env, uid: string): Promise<Response> {
   const deviceId = new URL(request.url).searchParams.get("deviceId");
   if (!validDeviceId(deviceId)) return json({ error: "Identificador do aparelho inválido ou ausente." }, 400);
-  const raw = await env.ORDERS.get(`license:device:${deviceId}`);
-  if (!raw) return json({ active: false, reason: "not_found" });
-  const license = JSON.parse(raw) as LicenseRecord;
-  if (license.uid !== uid) return json({ active: false, reason: "account_mismatch" }, 403);
-  if (license.deviceId !== deviceId) return json({ active: false, reason: "device_mismatch" }, 403);
-  const expired = license.expiresAt !== null && new Date(license.expiresAt).getTime() <= Date.now();
-  return json({
-    active: !expired,
-    reason: expired ? "expired" : "active",
-    plan: license.plan,
-    expiresAt: license.expiresAt,
-    activatedAt: license.activatedAt
-  });
+  if (!env.DB) return json({ error: "Banco de licenças indisponível; validação temporariamente bloqueada." }, 503);
+  const license = await getLicenseD1(env.DB, uid, deviceId);
+  return json(license);
 }
 
 export default {
