@@ -19,8 +19,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Atualizar npm
+        run: npm install --global npm@11.21.3
       - name: Instalar dependências
-        run: npm install
+        run: npm install --no-audit --no-fund
       - name: Verificar TypeScript
         run: npm run typecheck
       - name: Executar testes unitários
